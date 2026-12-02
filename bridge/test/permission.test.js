@@ -7,14 +7,38 @@ const { startBridge, waitForPort, connectAndAuth, nextMessageOrTimeoutSafe, stop
 
 const FAKE_OPENCODE = path.join(__dirname, '..', 'test-fixtures', 'fake-opencode.js');
 
-async function startWithFakeOpencode() {
+async function startWithFakeOpencode(extraEnv = {}) {
   const port = 26000 + Math.floor(Math.random() * 2000);
   const ocPort = 28000 + Math.floor(Math.random() * 2000);
   const token = 'permtesttoken';
   const wsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-perm-'));
-  const child = startBridge(port, token, wsRoot, { OPCODE: FAKE_OPENCODE, OC_SERVE_PORT: String(ocPort) });
+  const child = startBridge(port, token, wsRoot, {
+    OPCODE: FAKE_OPENCODE, OC_SERVE_PORT: String(ocPort), ...extraEnv
+  });
   await waitForPort(port);
-  return { child, port, ocPort, token };
+  return { child, port, ocPort, token, wsRoot };
+}
+
+async function receiveMatching(ws, predicate, attempts = 80) {
+  for (let i = 0; i < attempts; i++) {
+    const message = await nextMessageOrTimeoutSafe(ws, 1000);
+    if (message && predicate(message)) return message;
+  }
+  assert.fail('expected matching WebSocket message');
+}
+
+async function waitForRequest(ocPort, predicate) {
+  for (let i = 0; i < 80; i++) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${ocPort}/__requests`);
+      const requests = await response.json();
+      if (requests.some(predicate)) return;
+    } catch {
+      // The fixture may still be starting.
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.fail('expected matching fake opencode request');
 }
 
 test('PROMPT relays permission.asked/question.asked as PERMISSION_REQUEST/QUESTION_REQUEST', async () => {
@@ -170,4 +194,82 @@ test('KILL_TASK pushes a Cancelled chat message', async () => {
 
   ws.close();
   await stopBridge(child);
+});
+
+test('KILL_TASK keeps control through delayed abort and prompt completion', async () => {
+  const { child, port, ocPort, token, wsRoot } = await startWithFakeOpencode({
+    PAIRING_MAX_DEVICES: '2', FAKE_MESSAGE_DELAY_MS: '1500', FAKE_ABORT_DELAY_MS: '250'
+  });
+  const clientA = await connectAndAuth(port, token, 'controller-a');
+  const clientB = await connectAndAuth(port, token, 'controller-b');
+  try {
+    clientA.ws.send(JSON.stringify({ eventType: 'PROMPT', payload: 'slow prompt' }));
+    const task = await receiveMatching(clientA.ws, message => message.eventType === 'TASK_UPDATED');
+    await waitForRequest(ocPort, request => request.method === 'POST' && /\/message$/.test(request.url));
+
+    clientA.ws.send(JSON.stringify({ eventType: 'KILL_TASK', payload: task.payload.id }));
+    clientA.ws.send(JSON.stringify({ eventType: 'RELEASE_CONTROL' }));
+    const abortPending = await receiveMatching(clientA.ws, message =>
+      message.eventType === 'ERROR' && message.payload.operation === 'RELEASE_CONTROL');
+    assert.match(abortPending.payload.message, /No idle control lease/);
+
+    clientB.ws.send(JSON.stringify({ eventType: 'GIT', payload: 'status' }));
+    const otherDeviceBlocked = await receiveMatching(clientB.ws, message =>
+      message.eventType === 'ERROR' && message.payload.operation === 'GIT');
+    assert.match(otherDeviceBlocked.payload.message, /Another device/);
+
+    await receiveMatching(clientA.ws, message =>
+      message.eventType === 'CHAT_MESSAGE' && /cancel/i.test(String(message.payload.text)));
+    clientA.ws.send(JSON.stringify({ eventType: 'RELEASE_CONTROL' }));
+    const promptPending = await receiveMatching(clientA.ws, message =>
+      message.eventType === 'ERROR' && message.payload.operation === 'RELEASE_CONTROL');
+    assert.match(promptPending.payload.message, /No idle control lease/);
+
+    await receiveMatching(clientA.ws, message =>
+      message.eventType === 'TASK_REMOVED' && message.payload === task.payload.id);
+    clientA.ws.send(JSON.stringify({ eventType: 'RELEASE_CONTROL' }));
+    assert.equal((await receiveMatching(clientA.ws, message =>
+      message.eventType === 'CONTROL_RELEASED')).payload.deviceId, clientA.connected.payload.deviceId);
+
+    clientB.ws.send(JSON.stringify({ eventType: 'OPEN_WORKSPACE', payload: wsRoot }));
+    assert.equal((await receiveMatching(clientB.ws, message =>
+      message.eventType === 'WORKSPACE_OPENED')).payload.path, wsRoot);
+  } finally {
+    clientA.ws.close();
+    clientB.ws.close();
+    await stopBridge(child);
+  }
+});
+
+test('failed task abort remains active and reports the failure', async () => {
+  const { child, port, ocPort, token } = await startWithFakeOpencode({
+    FAKE_MESSAGE_DELAY_MS: '1000', FAKE_ABORT_STATUS: '500'
+  });
+  const { ws } = await connectAndAuth(port, token);
+  try {
+    ws.send(JSON.stringify({ eventType: 'PROMPT', payload: 'slow prompt' }));
+    const task = await receiveMatching(ws, message => message.eventType === 'TASK_UPDATED');
+    await waitForRequest(ocPort, request => request.method === 'POST' && /\/message$/.test(request.url));
+
+    ws.send(JSON.stringify({ eventType: 'KILL_TASK', payload: task.payload.id }));
+    const failure = await receiveMatching(ws, message =>
+      message.eventType === 'ERROR' && message.payload.operation === 'KILL_TASK');
+    assert.match(failure.payload.message, /opencode abort returned 500/);
+
+    ws.send(JSON.stringify({ eventType: 'FETCH_RUNTIME_STATE' }));
+    const snapshot = await receiveMatching(ws, message => message.eventType === 'RUNTIME_STATE');
+    assert.equal(snapshot.payload.tasks.some(item => item.id === task.payload.id), true);
+    ws.send(JSON.stringify({ eventType: 'RELEASE_CONTROL' }));
+    assert.equal((await receiveMatching(ws, message => message.eventType === 'ERROR'
+      && message.payload.operation === 'RELEASE_CONTROL')).payload.operation, 'RELEASE_CONTROL');
+
+    await receiveMatching(ws, message =>
+      message.eventType === 'TASK_REMOVED' && message.payload === task.payload.id);
+    ws.send(JSON.stringify({ eventType: 'RELEASE_CONTROL' }));
+    assert.equal((await receiveMatching(ws, message =>
+      message.eventType === 'CONTROL_RELEASED')).eventType, 'CONTROL_RELEASED');
+  } finally {
+    ws.close();
+    await stopBridge(child);
+  }
 });

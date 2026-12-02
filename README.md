@@ -358,10 +358,11 @@ From Android you can:
 - fork sessions
 - interrupt active tasks
 
-The active session ID survives bridge restarts through:
+The active session ID survives bridge restarts in a private host-state file
+keyed by the canonical workspace path:
 
 ```code
-.opencode-remote-session.json
+~/.opencode-remote-sessions/<workspace-sha256>.json
 ```
 
 ### Workspace browser
@@ -526,6 +527,7 @@ The bridge runs with the permissions of the user who starts it. It does not prov
 | `BRIDGE_TOKEN` | Random secret | Initial pairing secret |
 | `WORKSPACE_ROOT` | Current directory | Filesystem boundary |
 | `DEVICE_STORE_PATH` | `~/.opencode-remote-devices.json` | Authorized devices |
+| `SESSION_STATE_DIR` | `~/.opencode-remote-sessions` | Per-workspace active session IDs |
 | `AUDIT_LOG_PATH` | `<WORKSPACE_ROOT>/.opencode-remote-audit.log` | Audit records |
 | `OC_SERVE_PORT` | `4096` | OpenCode server port |
 | `OC_PROMPT_TIMEOUT_MS` | `120000` | Prompt timeout |

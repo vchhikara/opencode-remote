@@ -27,6 +27,94 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+/** A credential ready for durable storage, bound to the connection that issued it. */
+data class ConnectedCredential(
+    val attemptGeneration: Long,
+    val host: String,
+    val port: Int,
+    val token: String,
+    val deviceName: String,
+    val scheme: String
+)
+
+/** A proposed rotation, including the endpoint whose bridge requested it. */
+data class PreparedCredentialRotation(
+    val attemptGeneration: Long,
+    val deviceId: String,
+    val issuedToken: String,
+    val host: String,
+    val port: Int,
+    val deviceName: String,
+    val scheme: String
+)
+
+internal data class ConnectionAttempt(
+    val generation: Long,
+    val host: String,
+    val port: Int,
+    val token: String,
+    val deviceName: String,
+    val scheme: String
+) {
+    fun connectedCredential() = ConnectedCredential(
+        generation, host, port, token, deviceName, scheme
+    )
+
+    fun preparedRotation(payload: TokenRotatedPayload) = PreparedCredentialRotation(
+        generation, payload.deviceId, payload.issuedToken, host, port, deviceName, scheme
+    )
+}
+
+/**
+ * Atomically owns the current immutable connection attempt. A callback must present
+ * its generation before it can read or replace a credential, so an obsolete socket
+ * can never observe a later target's bearer.
+ */
+internal class ConnectionAttemptState(
+    host: String = "",
+    port: Int = 8080,
+    token: String = "",
+    deviceName: String = "",
+    scheme: String = "ws"
+) {
+    private val generations = AtomicLong(0)
+    private val active = AtomicReference<ConnectionAttempt?>(
+        if (host.isNotBlank() || token.isNotBlank()) {
+            ConnectionAttempt(generations.incrementAndGet(), host, port, token, deviceName, scheme)
+        } else {
+            null
+        }
+    )
+
+    fun replace(host: String, port: Int, token: String, deviceName: String, scheme: String): ConnectionAttempt {
+        val next = ConnectionAttempt(
+            generations.incrementAndGet(), host, port, token, deviceName, scheme
+        )
+        active.set(next)
+        return next
+    }
+
+    fun current(): ConnectionAttempt? = active.get()
+
+    fun current(generation: Long): ConnectionAttempt? =
+        active.get()?.takeIf { it.generation == generation }
+
+    fun updateToken(generation: Long, token: String): ConnectionAttempt? {
+        while (true) {
+            val current = active.get() ?: return null
+            if (current.generation != generation) return null
+            val updated = current.copy(token = token)
+            if (active.compareAndSet(current, updated)) return updated
+        }
+    }
+
+    fun clear() {
+        active.set(null)
+    }
+}
 
 /**
  * The app's single view onto the bridge session: domain state (workspaces, chat,
@@ -40,14 +128,15 @@ import kotlinx.serialization.json.JsonPrimitive
  * models it exactly and gets mapped below — see [com.opencode.remote.data.dto].
  */
 class RemoteSessionManager(
-    private var host: String = "",
-    private var port: Int = 8080,
-    private var deviceName: String = "",
-    private var token: String = "",
+    host: String = "",
+    port: Int = 8080,
+    deviceName: String = "",
+    token: String = "",
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO + Job()),
     private val clock: () -> Long = System::currentTimeMillis
 ) {
-    private var scheme: String = "ws"
+    private val attempts = ConnectionAttemptState(host, port, token, deviceName)
+    private val credentialStateLock = Any()
     private fun requireScheme(value: String): String = value.also { require(it == "ws" || it == "wss") }
 
     /** Ignore events belonging to another selected OpenCode session when tagged. */
@@ -170,15 +259,14 @@ class RemoteSessionManager(
     private val _auditLog = MutableStateFlow<List<AuditLogEntryDto>>(emptyList())
     val auditLog: StateFlow<List<AuditLogEntryDto>> = _auditLog.asStateFlow()
 
-    // Set when the bridge's CONNECTED payload carries a freshly issued
-    // per-device token (Task 8.1) in place of the pairing secret just used to
-    // connect — the caller (MainShell, which owns tokenStorage)
-    // observes this to persist the new token so future connects use it
-    // instead of the (possibly now-invalid) pairing secret.
-    private val _issuedToken = MutableStateFlow<String?>(null)
-    val issuedToken: StateFlow<String?> = _issuedToken.asStateFlow()
-    private val _preparedRotation = MutableStateFlow<TokenRotatedPayload?>(null)
-    val preparedRotation: StateFlow<TokenRotatedPayload?> = _preparedRotation.asStateFlow()
+    // One-shot persistence state. Unlike the former global token value, each
+    // credential carries the immutable endpoint and attempt generation that
+    // produced it, so a consumer cannot save it under whichever target the UI
+    // happens to display later.
+    private val _credentialToPersist = MutableStateFlow<ConnectedCredential?>(null)
+    val credentialToPersist: StateFlow<ConnectedCredential?> = _credentialToPersist.asStateFlow()
+    private val _preparedRotation = MutableStateFlow<PreparedCredentialRotation?>(null)
+    val preparedRotation: StateFlow<PreparedCredentialRotation?> = _preparedRotation.asStateFlow()
 
     // deviceId from the CONNECTED handshake, when the bridge includes it — the only
     // genuine way to tell which DEVICE_LIST entry is this phone (never guessed from
@@ -214,17 +302,32 @@ class RemoteSessionManager(
     var traceEnabled: Boolean = false
 
     fun connect(host: String, port: Int, token: String, deviceName: String, scheme: String = "ws") {
-        this.host = host
-        this.port = port
-        this.token = token
-        this.deviceName = deviceName
-        this.scheme = requireScheme(scheme)
-        connect()
+        val checkedScheme = requireScheme(scheme)
+        synchronized(credentialStateLock) {
+            val attempt = attempts.replace(host, port, token, deviceName, checkedScheme)
+            clearCredentialStateLocked()
+            connect(attempt, replaceExisting = true)
+        }
     }
 
     fun connect() {
-        ws.connect(host, port, scheme) session@{ markConnected ->
-            send(Frame.Text(json.encodeToString(createFrame("CONNECT", ConnectPayload(deviceName, token), json))))
+        synchronized(credentialStateLock) {
+            val attempt = attempts.current() ?: return
+            connect(attempt, replaceExisting = false)
+        }
+    }
+
+    private fun connect(attempt: ConnectionAttempt, replaceExisting: Boolean) {
+        ws.connect(attempt.host, attempt.port, attempt.scheme, replaceExisting) session@{ markConnected ->
+            val openingAttempt = attempts.current(attempt.generation) ?: run {
+                close()
+                return@session
+            }
+            send(Frame.Text(json.encodeToString(createFrame(
+                "CONNECT",
+                ConnectPayload(openingAttempt.deviceName, openingAttempt.token),
+                json
+            ))))
 
             var handshakeOk = false
             for (frame in incoming) {
@@ -235,12 +338,23 @@ class RemoteSessionManager(
                     when (wsFrame.eventType) {
                         "CONNECTED" -> {
                             val connected = wsFrame.decodePayload<ConnectedPayload>(json)
-                            connected?.deviceId?.let { _currentDeviceId.value = it }
-                            connected?.issuedToken?.let { fresh ->
-                                if (fresh != token) {
-                                    token = fresh
-                                    _issuedToken.value = fresh
+                            val credentialAttempt = synchronized(credentialStateLock) {
+                                val currentAttempt = attempts.current(attempt.generation)
+                                    ?: return@synchronized null
+                                val fresh = connected?.issuedToken
+                                val accepted = if (fresh != null && fresh != currentAttempt.token) {
+                                    attempts.updateToken(attempt.generation, fresh)
+                                        ?: return@synchronized null
+                                } else {
+                                    currentAttempt
                                 }
+                                connected?.deviceId?.let { _currentDeviceId.value = it }
+                                _credentialToPersist.value = accepted.connectedCredential()
+                                accepted
+                            }
+                            if (credentialAttempt == null) {
+                                close()
+                                return@session
                             }
                             handshakeOk = true
                             markConnected()
@@ -253,7 +367,9 @@ class RemoteSessionManager(
                             close()
                             return@session
                         }
-                        else -> handleIncomingMessage(text) // CONNECTED is followed by WORKSPACE_LIST/GIT_STATUS pushes
+                        else -> handleIncomingMessage(
+                            text, attempt.generation
+                        ) // CONNECTED is followed by WORKSPACE_LIST/GIT_STATUS pushes
                     }
                 } catch (e: Exception) {
                     Log.e("RemoteSessionManager", "Error parsing handshake frame", e)
@@ -263,12 +379,16 @@ class RemoteSessionManager(
             if (!handshakeOk) throw Exception("Handshake failed")
 
             for (frame in incoming) {
-                if (frame is Frame.Text) handleIncomingMessage(frame.readText())
+                if (frame is Frame.Text) handleIncomingMessage(frame.readText(), attempt.generation)
             }
         }
     }
 
-    internal suspend fun handleIncomingMessage(text: String) {
+    internal suspend fun handleIncomingMessage(text: String) =
+        handleIncomingMessage(text, attempts.current()?.generation)
+
+    private suspend fun handleIncomingMessage(text: String, attemptGeneration: Long?) {
+        if (attemptGeneration != null && attempts.current(attemptGeneration) == null) return
         try {
             val frame = json.decodeFromString<WebSocketFrame>(text)
             // Never log wire payloads: frames may carry bearer tokens, prompts and file data.
@@ -288,15 +408,22 @@ class RemoteSessionManager(
                     _pendingQuestion.value = snapshot.questions.firstOrNull { acceptsSession(it.sessionId) }
                 }
                 "TOKEN_ROTATION_PREPARED" -> frame.decodePayload<TokenRotatedPayload>(json)?.let {
-                    if (it.deviceId == _currentDeviceId.value &&
-                        it.issuedToken.matches(Regex("[a-f0-9]{64}"))) {
-                        _preparedRotation.value = it
+                    synchronized(credentialStateLock) {
+                        val attempt = attemptGeneration?.let(attempts::current) ?: return@synchronized
+                        if (it.deviceId == _currentDeviceId.value &&
+                            it.issuedToken.matches(Regex("[a-f0-9]{64}"))) {
+                            _preparedRotation.value = attempt.preparedRotation(it)
+                        }
                     }
                 }
                 "TOKEN_ROTATED" -> frame.decodePayload<TokenRotatedPayload>(json)?.let {
-                    if (it.deviceId == _currentDeviceId.value) {
-                        token = it.issuedToken
-                        _issuedToken.value = it.issuedToken
+                    synchronized(credentialStateLock) {
+                        if (it.deviceId == _currentDeviceId.value) {
+                            val generation = attemptGeneration ?: return@synchronized
+                            attempts.updateToken(generation, it.issuedToken)?.let { updated ->
+                                _credentialToPersist.value = updated.connectedCredential()
+                            }
+                        }
                     }
                 }
                 "WORKSPACE_LIST" -> frame.decodePayload<List<WorkspaceDto>>(json)?.let { _workspaces.value = it }
@@ -607,13 +734,28 @@ class RemoteSessionManager(
     fun rotateOwnToken() = sendRaw("ROTATE_TOKEN_PREPARE")
 
     /** Only call after the replacement was committed to encrypted local storage. */
-    fun acknowledgePreparedRotation(savedToken: String) {
-        val prepared = _preparedRotation.value ?: return
-        if (prepared.issuedToken != savedToken) return
-        token = savedToken
-        _issuedToken.value = savedToken
-        _preparedRotation.value = null
-        sendRaw("ROTATE_TOKEN_ACK")
+    fun acknowledgePersistedCredential(credential: ConnectedCredential): Boolean =
+        synchronized(credentialStateLock) {
+            if (_credentialToPersist.value == credential &&
+                attempts.current(credential.attemptGeneration)?.token == credential.token) {
+                _credentialToPersist.value = null
+                true
+            } else {
+                false
+            }
+        }
+
+    fun acknowledgePreparedRotation(rotation: PreparedCredentialRotation) {
+        val shouldAcknowledge = synchronized(credentialStateLock) {
+            val prepared = _preparedRotation.value ?: return@synchronized false
+            if (prepared != rotation) return@synchronized false
+            val updated = attempts.updateToken(rotation.attemptGeneration, rotation.issuedToken)
+                ?: return@synchronized false
+            _credentialToPersist.value = updated.connectedCredential()
+            _preparedRotation.value = null
+            true
+        }
+        if (shouldAcknowledge) sendRaw("ROTATE_TOKEN_ACK")
     }
 
     /** Release the single-controller lease so another paired device may mutate state. */
@@ -627,7 +769,17 @@ class RemoteSessionManager(
     fun fetchAuditLog() = sendRaw("FETCH_AUDIT_LOG")
 
     fun disconnect() {
-        ws.disconnect()
+        synchronized(credentialStateLock) {
+            attempts.clear()
+            clearCredentialStateLocked()
+            ws.disconnect()
+        }
+    }
+
+    private fun clearCredentialStateLocked() {
+        _credentialToPersist.value = null
+        _preparedRotation.value = null
+        _currentDeviceId.value = null
     }
 
     private fun closeToolStep(steps: List<ToolStep>, tool: String, failed: Boolean): List<ToolStep> {

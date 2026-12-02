@@ -113,7 +113,7 @@ Opens a session found via `FETCH_ALL_SESSIONS`, which may belong to a workspace 
 ```json
 { "eventType": "KILL_TASK", "payload": "taskId" }
 ```
-Bare string task id. Aborts the in-flight prompt generation server-side, removes the task, pushes `TASK_REMOVED` and a `CHAT_MESSAGE` ("Cancelled"). No direct reply.
+Bare string task id. Requests a server-side abort and keeps the task active until both the abort request and prompt runner settle. A successful cancellation pushes a `CHAT_MESSAGE` ("Cancelled"), followed by `TASK_REMOVED` when the prompt runner exits. A failed abort sends `ERROR` with `operation: "KILL_TASK"` and leaves the task active until the prompt finishes normally.
 
 ### `LIST_DEVICES`
 No payload. Replies `DEVICE_LIST` (never includes raw tokens).
@@ -122,7 +122,7 @@ No payload. Replies `DEVICE_LIST` (never includes raw tokens).
 The authenticated controller sends `ROTATE_TOKEN_PREPARE` without payload. The bridge persists the staged verifier but keeps the previous token valid and replies `TOKEN_ROTATION_PREPARED` with a new `issuedToken` and `deviceId`. The client must durably store the replacement before sending `ROTATE_TOKEN_ACK`, which invalidates the old token and returns `TOKEN_ROTATION_COMMITTED`. Reconnecting with a staged replacement token after a crash confirms the rotation automatically.
 
 ### `ROTATE_TOKEN` (legacy)
-No payload. Older clients may rotate in one step and receive `TOKEN_ROTATED`, immediately invalidating the old token. This legacy path is not crash safe; updated Android clients use the two-phase protocol.
+No payload. Older clients may rotate in one step and receive `TOKEN_ROTATED`, immediately invalidating the old token. The bridge rejects this request with `ERROR` while a two-phase replacement is staged for the device; the staged rotation must be acknowledged or recovered by reconnecting first. This legacy path is not crash safe; updated Android clients use the two-phase protocol.
 
 ### `REVOKE_TOKEN`
 ```json

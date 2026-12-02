@@ -26,6 +26,12 @@ class WsClientTest {
     }
 
     @Test
+    fun testExplicitTargetReplacementIsNeverSkipped() {
+        assertFalse(WsClient.shouldSkipConnect(ConnectionState.Connected, replaceExisting = true))
+        assertFalse(WsClient.shouldSkipConnect(ConnectionState.Connecting, replaceExisting = true))
+    }
+
+    @Test
     fun testShouldNotSkipConnectWhenDisconnectedErrorOrReconnecting() {
         assertFalse(WsClient.shouldSkipConnect(ConnectionState.Disconnected))
         assertFalse(WsClient.shouldSkipConnect(ConnectionState.Error("boom")))

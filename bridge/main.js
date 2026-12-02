@@ -3,6 +3,7 @@ const { Bonjour } = require('bonjour-service');
 const { exec, spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
+const net = require('net');
 const path = require('path');
 const os = require('os');
 const QRCode = require('qrcode');
@@ -10,6 +11,7 @@ const { listAllSessions } = require('./sessionStore');
 
 const PORT = parseInt(process.argv[2] || process.env.PORT || '8080', 10);
 const BIND_HOST = process.env.BRIDGE_HOST || '0.0.0.0';
+const TRUSTED_PROXY_IPS = parseTrustedProxyIps(process.env.TRUSTED_PROXY_IPS);
 const MAX_WS_PAYLOAD = 16 * 1024 * 1024;
 const MAX_CLIENTS = 64;
 const MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
@@ -39,6 +41,7 @@ console.log(`  Auth token: ${AUTH_TOKEN}`);
 // (Task 8.2) meaningful — revoking one device's token doesn't affect any
 // other paired device or require re-pairing everyone.
 const DEVICE_STORE_PATH = process.env.DEVICE_STORE_PATH || path.join(os.homedir(), '.opencode-remote-devices.json');
+const SESSION_STATE_DIR = path.resolve(process.env.SESSION_STATE_DIR || path.join(os.homedir(), '.opencode-remote-sessions'));
 let deviceTokens = loadDeviceTokens();
 
 // A SHA-256 verifier is stored instead of a reusable bearer token. Existing
@@ -97,6 +100,18 @@ function persistDeviceTokens(tokens) {
     if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
   }
 }
+
+function committedDeviceTokenStore(deviceId, key, record) {
+  const replacement = Object.assign(Object.create(null), deviceTokens);
+  for (const [candidateKey, candidate] of Object.entries(replacement)) {
+    if (candidate.deviceId === deviceId) delete replacement[candidateKey];
+  }
+  const committed = { ...record };
+  delete committed.rotationSupersedes;
+  replacement[key] = committed;
+  return replacement;
+}
+
 function issueDeviceToken(deviceName) {
   const token = crypto.randomBytes(32).toString('hex');
   const deviceId = crypto.randomUUID();
@@ -113,26 +128,77 @@ function timingSafeTokenEquals(a, b) {
   return bufA.length === bufB.length && bufA.length > 0 && crypto.timingSafeEqual(bufA, bufB);
 }
 
-// Rate-limit rejected authentication attempts by the socket's actual peer IP.
-// Ignore X-Forwarded-For because a client can forge it unless a trusted proxy is configured.
+function normalizeIp(value) {
+  if (typeof value !== 'string') return null;
+  const candidate = value.trim().toLowerCase();
+  if (candidate.startsWith('::ffff:') && net.isIP(candidate.slice(7)) === 4) {
+    return candidate.slice(7);
+  }
+  return net.isIP(candidate) ? candidate : null;
+}
+
+function parseTrustedProxyIps(value) {
+  if (!value) return new Set();
+  const ips = value.split(',').map(entry => normalizeIp(entry));
+  if (ips.some(ip => ip === null)) {
+    throw new Error('TRUSTED_PROXY_IPS must contain only comma-separated IP literals');
+  }
+  return new Set(ips);
+}
+
+function singleHeader(req, name) {
+  const values = [];
+  for (let i = 0; i < req.rawHeaders.length; i += 2) {
+    if (req.rawHeaders[i].toLowerCase() === name) values.push(req.rawHeaders[i + 1]);
+  }
+  return values.length === 1 ? values[0] : null;
+}
+
+// Default deployments rate-limit by the actual socket peer and ignore all
+// forwarded headers. Trusted proxy mode fails closed unless the socket peer is
+// allowlisted and Cloudflare supplied one valid, edge-controlled client IP.
+function authRateLimitKey(req) {
+  const peerIp = normalizeIp(req.socket.remoteAddress);
+  if (TRUSTED_PROXY_IPS.size === 0) return `peer:${peerIp || 'unknown'}`;
+  if (!peerIp || !TRUSTED_PROXY_IPS.has(peerIp)) return null;
+  const clientIp = normalizeIp(singleHeader(req, 'cf-connecting-ip'));
+  return clientIp ? `client:${clientIp}` : null;
+}
+
 const authFailures = new Map();
-function rejectAuthFrom(ip) {
+function rejectAuthFrom(key) {
   const now = Date.now();
-  const previous = authFailures.get(ip);
+  const previous = authFailures.get(key);
   const count = previous && now - previous.started < AUTH_FAILURE_WINDOW_MS ? previous.count + 1 : 1;
-  authFailures.delete(ip);
-  authFailures.set(ip, { count, started: count === 1 ? now : previous.started });
+  authFailures.delete(key);
+  authFailures.set(key, { count, started: count === 1 ? now : previous.started });
   if (authFailures.size > MAX_AUTH_FAILURE_ENTRIES) authFailures.delete(authFailures.keys().next().value);
   return count >= AUTH_FAILURE_LIMIT;
 }
-function isAuthBlocked(ip) {
-  const state = authFailures.get(ip);
+function isAuthBlocked(key) {
+  const state = authFailures.get(key);
   if (!state) return false;
   if (Date.now() - state.started >= AUTH_FAILURE_WINDOW_MS) {
-    authFailures.delete(ip);
+    authFailures.delete(key);
     return false;
   }
   return state.count >= AUTH_FAILURE_LIMIT;
+}
+
+// Serialize at the call site, then route every outbound frame through this
+// single projected-queue check. ws.bufferedAmount alone omits the frame about
+// to be queued, so include its encoded bytes before allowing the send.
+function sendMessage(ws, message, maxMessageBytes = Infinity) {
+  const messageBytes = Buffer.byteLength(message);
+  if (messageBytes > maxMessageBytes) return 'too-large';
+  if (ws.readyState !== WebSocket.OPEN) return 'unavailable';
+  if (messageBytes > MAX_BUFFERED_BYTES ||
+      ws.bufferedAmount > MAX_BUFFERED_BYTES - messageBytes) {
+    ws.close(1013, 'slow consumer');
+    return 'overflow';
+  }
+  ws.send(message);
+  return 'sent';
 }
 
 // Best-effort short disconnect catch-up for previously paired devices.
@@ -145,8 +211,7 @@ function replayNotifications(ws) {
   const last = deliveredNotificationSeq.get(ws.deviceId) || 0;
   for (const payload of notificationHistory) {
     if (payload.seq <= last) continue;
-    if (ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > MAX_BUFFERED_BYTES) return;
-    ws.send(JSON.stringify({ eventType: 'NOTIFY', payload }));
+    if (sendMessage(ws, JSON.stringify({ eventType: 'NOTIFY', payload })) !== 'sent') return;
     deliveredNotificationSeq.set(ws.deviceId, payload.seq);
   }
 }
@@ -171,13 +236,23 @@ const CONTEXT_SWITCH_ACTIONS = new Set([
 const promptQueue = [];
 const MAX_QUEUED_PROMPTS = 8;
 let drainingPrompts = false;
+// Cancellation stays active until both the abort request and runPrompt settle.
+const cancellingTasks = new Map();
 // Synchronous admission gate around asynchronous workspace/session changes.
 let contextMutationPending = false;
 let controllerDeviceId = null;
+function controllerIsIdle() {
+  return !drainingPrompts && promptQueue.length === 0 && Object.keys(tasks).length === 0
+    && cancellingTasks.size === 0 && !contextMutationPending;
+}
 function releaseControllerIfIdle() {
-  if (drainingPrompts || promptQueue.length || Object.keys(tasks).length) return;
+  if (!controllerIsIdle()) return;
   if (![...clients].some(client => client.authenticated && client.readyState === WebSocket.OPEN
       && client.deviceId === controllerDeviceId)) controllerDeviceId = null;
+}
+function finishContextMutation() {
+  contextMutationPending = false;
+  releaseControllerIfIdle();
 }
 let sessions = {};
 let activeWorkspace = process.cwd();
@@ -258,20 +333,49 @@ let ocServeProc = null;
 let ocReadyPromise = null;
 let ocSessionId = null;
 
-// Session-id persistence across bridge restarts (Task 3.2). Stored as a small
-// JSON file inside the workspace, keyed by nothing else — one bridge process
-// serves one workspace at a time, so one file is enough. A bridge crash/
-// restart then resumes the same opencode session instead of silently
-// starting a fresh one.
+// Session-id persistence across bridge restarts (Task 3.2). Bridge-owned
+// metadata must stay outside the repository: a checkout can contain symlinks
+// and must never control the destination of a host-state write. Hashing the
+// canonical workspace path keeps one stable file per workspace without
+// exposing path names in the private state directory.
+function ensureSessionStateDir() {
+  fs.mkdirSync(SESSION_STATE_DIR, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(SESSION_STATE_DIR);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error('session state path must be a regular directory');
+  }
+  if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+    throw new Error('session state directory must be owned by the bridge user');
+  }
+  fs.chmodSync(SESSION_STATE_DIR, 0o700);
+  return fs.realpathSync(SESSION_STATE_DIR);
+}
+
 function sessionStateFilePath() {
-  return path.join(activeWorkspace, '.opencode-remote-session.json');
+  const workspace = fs.realpathSync(activeWorkspace);
+  const stateDir = ensureSessionStateDir();
+  if (stateDir === workspace || stateDir.startsWith(workspace + path.sep)) {
+    throw new Error('session state directory must be outside the active workspace');
+  }
+  const workspaceKey = crypto.createHash('sha256').update(workspace).digest('hex');
+  return path.join(stateDir, `${workspaceKey}.json`);
 }
 
 function persistSessionId() {
+  let tmp = null;
   try {
-    fs.writeFileSync(sessionStateFilePath(), JSON.stringify({ sessionId: ocSessionId }));
+    const stateFile = sessionStateFilePath();
+    tmp = `${stateFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ sessionId: ocSessionId }), { mode: 0o600, flag: 'wx' });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, stateFile);
+    tmp = null;
   } catch (e) {
     console.log(`  ! failed to persist session id: ${e.message}`);
+  } finally {
+    if (tmp) {
+      try { fs.unlinkSync(tmp); } catch {}
+    }
   }
 }
 
@@ -314,12 +418,8 @@ function tokenizeGitArgs(s) {
 function broadcast(eventType, payload) {
   const msg = JSON.stringify({ eventType, payload });
   for (const ws of clients) {
-    if (ws.readyState !== 1 || !ws.authenticated) continue;
-    if (ws.bufferedAmount > MAX_BUFFERED_BYTES) {
-      ws.close(1013, 'slow consumer');
-      continue;
-    }
-    ws.send(msg);
+    if (!ws.authenticated) continue;
+    sendMessage(ws, msg);
   }
 }
 
@@ -345,7 +445,7 @@ function pushGitStatus(ws) {
     const canPush = !!(aheadMatch && parseInt(aheadMatch[1], 10) > 0);
     const canPull = !!(behindMatch && parseInt(behindMatch[1], 10) > 0);
     const data = { branch, modifiedFiles: modified, addedFiles: added, deletedFiles: deleted, canPush, canPull };
-    if (ws) ws.send(JSON.stringify({ eventType: 'GIT_STATUS', payload: data }));
+    if (ws) sendMessage(ws, JSON.stringify({ eventType: 'GIT_STATUS', payload: data }));
     else broadcast('GIT_STATUS', data);
   });
 }
@@ -645,6 +745,34 @@ async function ensureSession() {
   return ocSessionId;
 }
 
+function beginPromptCancellation(task, ws) {
+  const taskId = task.id;
+  if (cancellingTasks.has(taskId)) return;
+
+  const cancellation = { promise: null };
+  cancellingTasks.set(taskId, cancellation);
+  // runPrompt will observe this state after session setup and skip submitting
+  // the message when cancellation wins that race.
+  if (!task.sessionId) return;
+
+  cancellation.promise = (async () => {
+    try {
+      const res = await ocFetch(`/session/${task.sessionId}/abort`, { method: 'POST' });
+      if (!res.ok) throw new Error(`opencode abort returned ${res.status}`);
+      pushChatMessage('Cancelled', false, 'Cancelled', false);
+    } catch (error) {
+      // A failed abort means the prompt is still active. Keep its task entry
+      // until runPrompt settles and make the failure visible to the requester.
+      cancellingTasks.delete(taskId);
+      if (ws.readyState === WebSocket.OPEN) {
+        sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
+          operation: 'KILL_TASK', message: `Could not cancel task: ${error.message}`
+        } }));
+      }
+    }
+  })();
+}
+
 async function runPrompt(prompt) {
   pushAgentState('Thinking...');
   const taskId = `prompt-${crypto.randomUUID()}`;
@@ -658,6 +786,11 @@ async function runPrompt(prompt) {
     startEventStream(broadcast); // idempotent; no-op if already streaming
     const sessionId = await ensureSession();
     task.sessionId = sessionId;
+    const pendingCancellation = cancellingTasks.get(taskId);
+    if (pendingCancellation && !pendingCancellation.promise) {
+      pushChatMessage('Cancelled', false, 'Cancelled', false);
+      return;
+    }
 
     const res = await ocFetch(`/session/${sessionId}/message`, {
       method: 'POST',
@@ -705,6 +838,9 @@ async function runPrompt(prompt) {
     pushChatMessage(message, false, 'Error', false);
     notifyExternal('error', { taskId, message });
   } finally {
+    const cancellation = cancellingTasks.get(taskId);
+    if (cancellation && cancellation.promise) await cancellation.promise;
+    cancellingTasks.delete(taskId);
     delete tasks[taskId];
     pushTaskRemoved(taskId);
     releaseControllerIfIdle();
@@ -797,8 +933,13 @@ const wss = new WebSocketServer({
 });
 
 wss.on('connection', (ws, req) => {
-  const clientAddr = req.socket.remoteAddress || 'unknown';
-  if (isAuthBlocked(clientAddr)) {
+  const clientAddr = normalizeIp(req.socket.remoteAddress) || 'unknown';
+  const authKey = authRateLimitKey(req);
+  if (authKey === null) {
+    ws.close(1008, 'trusted proxy identity required');
+    return;
+  }
+  if (isAuthBlocked(authKey)) {
     ws.close(4008, 'authentication rate limit');
     return;
   }
@@ -821,7 +962,7 @@ wss.on('connection', (ws, req) => {
     try {
       frame = JSON.parse(data.toString());
     } catch (e) {
-      ws.send(JSON.stringify({ eventType: 'ERROR', payload: { message: 'Malformed JSON frame' } }));
+      sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: { message: 'Malformed JSON frame' } }));
       return;
     }
     if (!frame || typeof frame !== 'object' || Array.isArray(frame)) {
@@ -853,19 +994,20 @@ wss.on('connection', (ws, req) => {
         // A client can reconnect with its staged bearer after saving it but
         // before acknowledging rotation. That reconnect commits the rotation.
         const priorKey = existingDevice.rotationSupersedes;
-        if (typeof priorKey === 'string'
-            && /^sha256:[a-f0-9]{64}$/.test(priorKey)
-            && deviceTokens[priorKey]?.deviceId === existingDevice.deviceId) {
+        if (Object.hasOwn(existingDevice, 'rotationSupersedes')) {
+          if (typeof priorKey !== 'string'
+              || !/^sha256:[a-f0-9]{64}$/.test(priorKey)
+              || deviceTokens[priorKey]?.deviceId !== existingDevice.deviceId) {
+            ws.close(4001, 'invalid rotation state');
+            return;
+          }
           try {
-            const replacement = Object.assign(Object.create(null), deviceTokens);
-            delete replacement[priorKey];
-            const confirmed = { ...existingDevice };
-            delete confirmed.rotationSupersedes;
-            replacement[lookupKey] = confirmed;
+            const replacement = committedDeviceTokenStore(
+              existingDevice.deviceId, lookupKey, existingDevice);
             persistDeviceTokens(replacement);
             deviceTokens = replacement;
             for (const other of clients) {
-              if (other.deviceTokenKey === priorKey) {
+              if (other.deviceId === existingDevice.deviceId) {
                 other.authenticated = false;
                 other.close(4001, 'rotated');
               }
@@ -877,14 +1019,14 @@ wss.on('connection', (ws, req) => {
         }
         ws.authenticated = true;
         clearTimeout(authTimer);
-        authFailures.delete(clientAddr);
+        authFailures.delete(authKey);
         ws.deviceToken = suppliedToken;
         ws.deviceTokenKey = lookupKey;
         ws.deviceId = existingDevice.deviceId;
         ws.deviceName = existingDevice.deviceName || deviceName;
         sessions[suppliedToken] = { name: deviceName, workspace: activeWorkspace };
-        ws.send(JSON.stringify({ eventType: 'CONNECTED', payload: { sessionId: suppliedToken, deviceId: existingDevice.deviceId, deviceName } }));
-        ws.send(JSON.stringify({ eventType: 'WORKSPACE_LIST', payload: workspaces }));
+        sendMessage(ws, JSON.stringify({ eventType: 'CONNECTED', payload: { sessionId: suppliedToken, deviceId: existingDevice.deviceId, deviceName } }));
+        sendMessage(ws, JSON.stringify({ eventType: 'WORKSPACE_LIST', payload: workspaces }));
         replayNotifications(ws);
         pushGitStatus(ws);
         return;
@@ -905,7 +1047,7 @@ wss.on('connection', (ws, req) => {
         pairingsRemaining -= 1;
         ws.authenticated = true;
         clearTimeout(authTimer);
-        authFailures.delete(clientAddr);
+        authFailures.delete(authKey);
         ws.deviceToken = token;
         ws.deviceTokenKey = deviceTokenKey(token);
         ws.deviceId = deviceId;
@@ -913,47 +1055,47 @@ wss.on('connection', (ws, req) => {
         // Newly paired devices should not see earlier notifications.
         deliveredNotificationSeq.set(deviceId, notificationSeq);
         sessions[token] = { name: deviceName, workspace: activeWorkspace };
-        ws.send(JSON.stringify({ eventType: 'CONNECTED', payload: { sessionId: token, deviceId, deviceName, issuedToken: token } }));
-        ws.send(JSON.stringify({ eventType: 'WORKSPACE_LIST', payload: workspaces }));
+        sendMessage(ws, JSON.stringify({ eventType: 'CONNECTED', payload: { sessionId: token, deviceId, deviceName, issuedToken: token } }));
+        sendMessage(ws, JSON.stringify({ eventType: 'WORKSPACE_LIST', payload: workspaces }));
         replayNotifications(ws);
         pushGitStatus(ws);
         return;
       }
 
       // Neither a known device token nor the pairing secret.
-      ws.close(rejectAuthFrom(clientAddr) ? 4008 : 4001, 'unauthorized');
+      ws.close(rejectAuthFrom(authKey) ? 4008 : 4001, 'unauthorized');
       return;
     }
 
     if (!ws.authenticated) {
-      ws.close(rejectAuthFrom(clientAddr) ? 4008 : 4001, 'unauthorized');
+      ws.close(rejectAuthFrom(authKey) ? 4008 : 4001, 'unauthorized');
       return;
     }
 
     if (eventType === 'RELEASE_CONTROL') {
-      if (controllerDeviceId === ws.deviceId && Object.keys(tasks).length === 0) {
+      if (controllerDeviceId === ws.deviceId && controllerIsIdle()) {
         controllerDeviceId = null;
-        ws.send(JSON.stringify({ eventType: 'CONTROL_RELEASED', payload: { deviceId: ws.deviceId } }));
+        sendMessage(ws, JSON.stringify({ eventType: 'CONTROL_RELEASED', payload: { deviceId: ws.deviceId } }));
       } else {
-        ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+        sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
           operation: 'RELEASE_CONTROL', message: 'No idle control lease owned by this device' } }));
       }
       return;
     }
     if (MUTATING_ACTIONS.has(eventType)) {
       if (controllerDeviceId !== null && controllerDeviceId !== ws.deviceId) {
-        ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+        sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
           operation: eventType, message: 'Another device currently controls this bridge' } }));
         return;
       }
       if (CONTEXT_SWITCH_ACTIONS.has(eventType) &&
           (drainingPrompts || promptQueue.length || Object.keys(tasks).length)) {
-        ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+        sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
           operation: eventType, message: 'Wait for the running prompt to finish before switching context' } }));
         return;
       }
       if (contextMutationPending) {
-        ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+        sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
           operation: eventType,
           message: 'A session or workspace change is still in progress'
         } }));
@@ -966,11 +1108,11 @@ wss.on('connection', (ws, req) => {
       case 'FETCH_RUNTIME_STATE': {
         // A reconnect explicitly requests a full current-state replacement.
         // Deliberately not sent during legacy CONNECT handshakes.
-        ws.send(JSON.stringify({ eventType: 'RUNTIME_STATE', payload: runtimeSnapshot() }));
+        sendMessage(ws, JSON.stringify({ eventType: 'RUNTIME_STATE', payload: runtimeSnapshot() }));
         break;
       }
       case 'FETCH_WORKSPACES': {
-        ws.send(JSON.stringify({ eventType: 'WORKSPACE_LIST', payload: workspaces }));
+        sendMessage(ws, JSON.stringify({ eventType: 'WORKSPACE_LIST', payload: workspaces }));
         break;
       }
       case 'OPEN_WORKSPACE': {
@@ -978,16 +1120,16 @@ wss.on('connection', (ws, req) => {
         try {
           const { resolved, error } = resolveWithinWorkspaceRoot(dir);
           if (error) {
-            ws.send(JSON.stringify({ eventType: 'ERROR', payload: { message: error } }));
+            sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: { message: error } }));
           } else {
             activeWorkspace = resolved;
             if (!workspaces.some(w => w.path === resolved)) workspaces.push(makeWorkspaceEntry(resolved));
             if (ocServeProc) startOpenCodeServer(); // already running -> restart bound to the new dir
-            ws.send(JSON.stringify({ eventType: 'WORKSPACE_OPENED', payload: { path: resolved } }));
+            sendMessage(ws, JSON.stringify({ eventType: 'WORKSPACE_OPENED', payload: { path: resolved } }));
             broadcast('WORKSPACE_LIST', workspaces);
           }
         } catch (e) {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: { message: e.message } }));
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: { message: e.message } }));
         }
         break;
       }
@@ -999,13 +1141,13 @@ wss.on('connection', (ws, req) => {
         try {
           const { resolved, error } = resolveWithinWorkspaceRoot(dir);
           if (error) {
-            ws.send(JSON.stringify({ eventType: 'ERROR', payload: { message: error } }));
+            sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: { message: error } }));
           } else {
             if (!workspaces.some(w => w.path === resolved)) workspaces.push(makeWorkspaceEntry(resolved));
             broadcast('WORKSPACE_LIST', workspaces);
           }
         } catch (e) {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: { message: e.message } }));
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: { message: e.message } }));
         }
         break;
       }
@@ -1015,19 +1157,21 @@ wss.on('connection', (ws, req) => {
         const structured = payload !== null && typeof payload === 'object' && !Array.isArray(payload);
         const requestId = structured ? payload.requestId : null;
         if (structured && (typeof requestId !== 'string' || requestId.length < 1 || requestId.length > 128)) {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
             operation: 'FETCH_FILE_TREE', message: 'Invalid request ID' } }));
           break;
         }
         try {
           const tree = fileTreeToJson(activeWorkspace, path.basename(activeWorkspace));
           const reply = structured ? { requestId, tree } : tree;
-          if (Buffer.byteLength(JSON.stringify(reply)) > MAX_FILE_CONTENT_BYTES) {
+          const sendResult = sendMessage(ws,
+            JSON.stringify({ eventType: 'FILE_TREE', payload: reply }),
+            MAX_FILE_CONTENT_BYTES);
+          if (sendResult === 'too-large') {
             throw new Error('File tree exceeds the 8 MiB direct-response limit');
           }
-          ws.send(JSON.stringify({ eventType: 'FILE_TREE', payload: reply }));
         } catch (e) {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
             operation: 'FETCH_FILE_TREE', message: e.message,
             ...(structured ? { requestId } : {}) } }));
         }
@@ -1041,7 +1185,7 @@ wss.on('connection', (ws, req) => {
         const validRequest = !structured || (typeof requestId === 'string'
           && requestId.length >= 1 && requestId.length <= 128);
         const sendFileError = (message) => {
-          ws.send(JSON.stringify({
+          sendMessage(ws, JSON.stringify({
             eventType: 'ERROR',
             payload: { message, operation: 'FETCH_FILE',
               ...(validRequest && structured ? { requestId } : {}) }
@@ -1061,7 +1205,12 @@ wss.on('connection', (ws, req) => {
             }
             const content = fs.readFileSync(fullPath, 'utf-8');
             const response = structured ? { requestId, path: fp, content } : content;
-            ws.send(JSON.stringify({ eventType: 'FILE_CONTENT', payload: response }));
+            const sendResult = sendMessage(ws,
+              JSON.stringify({ eventType: 'FILE_CONTENT', payload: response }),
+              MAX_FILE_CONTENT_BYTES);
+            if (sendResult === 'too-large') {
+              sendFileError('File exceeds the 8 MiB direct-response limit');
+            }
           } else {
             sendFileError(`File not found: ${fp}`);
           }
@@ -1072,12 +1221,12 @@ wss.on('connection', (ws, req) => {
       }
       case 'PROMPT': {
         if (typeof payload !== 'string' || !payload.trim() || payload.length > 65536) {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
             operation: 'PROMPT', message: 'Prompt must contain 1 to 65536 characters' } }));
           break;
         }
         if (promptQueue.length >= MAX_QUEUED_PROMPTS) {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
             operation: 'PROMPT', message: 'Prompt queue full' } }));
           break;
         }
@@ -1103,12 +1252,12 @@ wss.on('connection', (ws, req) => {
             const res = await ocFetch('/session');
             if (!res.ok) throw new Error(`list sessions returned ${res.status}`);
             const sessions = await res.json();
-            ws.send(JSON.stringify({
+            sendMessage(ws, JSON.stringify({
               eventType: 'SESSION_LIST',
               payload: sessions.map(s => ({ id: s.id, title: s.title, updatedAt: s.time && s.time.updated }))
             }));
           } catch (e) {
-            ws.send(JSON.stringify({ eventType: 'ERROR', payload: { message: `LIST_SESSIONS failed: ${e.message}` } }));
+            sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: { message: `LIST_SESSIONS failed: ${e.message}` } }));
           }
         })();
         break;
@@ -1124,11 +1273,11 @@ wss.on('connection', (ws, req) => {
             if (!res.ok) throw new Error(`session not found (${res.status})`);
             ocSessionId = targetId;
             persistSessionId();
-            ws.send(JSON.stringify({ eventType: 'SESSION_SWITCHED', payload: { id: targetId } }));
+            sendMessage(ws, JSON.stringify({ eventType: 'SESSION_SWITCHED', payload: { id: targetId } }));
           } catch (e) {
-            ws.send(JSON.stringify({ eventType: 'ERROR', payload: { message: `SWITCH_SESSION failed: ${e.message}` } }));
+            sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: { message: `SWITCH_SESSION failed: ${e.message}` } }));
           }
-        })().finally(() => { contextMutationPending = false; });
+        })().finally(finishContextMutation);
         break;
       }
       case 'FETCH_ALL_SESSIONS': {
@@ -1138,16 +1287,16 @@ wss.on('connection', (ws, req) => {
         const requestId = opts.requestId;
         if (requestId !== undefined && (typeof requestId !== 'string'
             || requestId.length < 1 || requestId.length > 128)) {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
             message: 'Invalid global-session request ID', operation: 'FETCH_ALL_SESSIONS' } }));
           break;
         }
         try {
           const result = listAllSessions({ limit: opts.limit, cursor: opts.cursor });
-          ws.send(JSON.stringify({ eventType: 'ALL_SESSIONS_LIST', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'ALL_SESSIONS_LIST', payload: {
             ...result, ...(requestId ? { requestId } : {}) } }));
         } catch (e) {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
             message: `FETCH_ALL_SESSIONS failed: ${e.message}`, operation: 'FETCH_ALL_SESSIONS',
             ...(requestId ? { requestId } : {}) } }));
         }
@@ -1168,12 +1317,12 @@ wss.on('connection', (ws, req) => {
         (async () => {
           try {
             if (!id || !worktree) {
-              ws.send(JSON.stringify({ eventType: 'ERROR', payload: { message: 'OPEN_SESSION_GLOBAL requires both id and worktree', operation: 'OPEN_SESSION_GLOBAL' } }));
+              sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: { message: 'OPEN_SESSION_GLOBAL requires both id and worktree', operation: 'OPEN_SESSION_GLOBAL' } }));
               return;
             }
             const { resolved, error } = resolveWithinWorkspaceRoot(worktree);
             if (error) {
-              ws.send(JSON.stringify({ eventType: 'ERROR', payload: { message: error, operation: 'OPEN_SESSION_GLOBAL' } }));
+              sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: { message: error, operation: 'OPEN_SESSION_GLOBAL' } }));
               return;
             }
             activeWorkspace = resolved;
@@ -1190,7 +1339,7 @@ wss.on('connection', (ws, req) => {
             if (!res.ok) throw new Error(`session not found (${res.status})`);
             ocSessionId = id;
             persistSessionId();
-            ws.send(JSON.stringify({ eventType: 'SESSION_OPENED', payload: { id, worktree: resolved } }));
+            sendMessage(ws, JSON.stringify({ eventType: 'SESSION_OPENED', payload: { id, worktree: resolved } }));
             broadcast('WORKSPACE_LIST', workspaces);
           } catch (e) {
             // Roll back an unsuccessful workspace/session transition.
@@ -1204,9 +1353,9 @@ wss.on('connection', (ws, req) => {
                 console.log('  ! failed to restore previous workspace context');
               }
             }
-            ws.send(JSON.stringify({ eventType: 'ERROR', payload: { message: `OPEN_SESSION_GLOBAL failed: ${e.message}`, operation: 'OPEN_SESSION_GLOBAL' } }));
+            sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: { message: `OPEN_SESSION_GLOBAL failed: ${e.message}`, operation: 'OPEN_SESSION_GLOBAL' } }));
           }
-        })().finally(() => { contextMutationPending = false; });
+        })().finally(finishContextMutation);
         break;
       }
       case 'NEW_SESSION': {
@@ -1221,11 +1370,11 @@ wss.on('connection', (ws, req) => {
             const session = await res.json();
             ocSessionId = session.id;
             persistSessionId();
-            ws.send(JSON.stringify({ eventType: 'SESSION_SWITCHED', payload: { id: session.id } }));
+            sendMessage(ws, JSON.stringify({ eventType: 'SESSION_SWITCHED', payload: { id: session.id } }));
           } catch (e) {
-            ws.send(JSON.stringify({ eventType: 'ERROR', payload: { message: `NEW_SESSION failed: ${e.message}` } }));
+            sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: { message: `NEW_SESSION failed: ${e.message}` } }));
           }
-        })().finally(() => { contextMutationPending = false; });
+        })().finally(finishContextMutation);
         break;
       }
       case 'FORK_SESSION': {
@@ -1241,11 +1390,11 @@ wss.on('connection', (ws, req) => {
             const forked = await res.json();
             ocSessionId = forked.id;
             persistSessionId();
-            ws.send(JSON.stringify({ eventType: 'SESSION_SWITCHED', payload: { id: forked.id } }));
+            sendMessage(ws, JSON.stringify({ eventType: 'SESSION_SWITCHED', payload: { id: forked.id } }));
           } catch (e) {
-            ws.send(JSON.stringify({ eventType: 'ERROR', payload: { message: `FORK_SESSION failed: ${e.message}` } }));
+            sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: { message: `FORK_SESSION failed: ${e.message}` } }));
           }
-        })().finally(() => { contextMutationPending = false; });
+        })().finally(finishContextMutation);
         break;
       }
       case 'PERMISSION_REPLY': {
@@ -1320,7 +1469,7 @@ wss.on('connection', (ws, req) => {
         const existing = oldKey && Object.hasOwn(deviceTokens, oldKey)
           ? deviceTokens[oldKey] : null;
         if (!existing || existing.deviceId !== ws.deviceId) {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
             operation: 'ROTATE_TOKEN_PREPARE', message: 'Invalid device credential' } }));
           break;
         }
@@ -1330,17 +1479,17 @@ wss.on('connection', (ws, req) => {
           const replacement = Object.assign(Object.create(null), deviceTokens);
           for (const [key, record] of Object.entries(replacement)) {
             if (key !== oldKey && record.deviceId === ws.deviceId
-                && record.rotationSupersedes === oldKey) delete replacement[key];
+                && Object.hasOwn(record, 'rotationSupersedes')) delete replacement[key];
           }
           replacement[nextKey] = { ...existing, issuedAt: Date.now(),
             rotationSupersedes: oldKey };
           persistDeviceTokens(replacement);
           deviceTokens = replacement;
           ws.pendingRotation = { oldKey, nextKey, nextToken };
-          ws.send(JSON.stringify({ eventType: 'TOKEN_ROTATION_PREPARED', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'TOKEN_ROTATION_PREPARED', payload: {
             deviceId: ws.deviceId, issuedToken: nextToken } }));
         } catch (error) {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
             operation: 'ROTATE_TOKEN_PREPARE', message: 'Could not stage token rotation' } }));
         }
         break;
@@ -1349,17 +1498,15 @@ wss.on('connection', (ws, req) => {
         const pending = ws.pendingRotation;
         if (!pending || pending.oldKey !== ws.deviceTokenKey ||
             deviceTokens[pending.nextKey]?.deviceId !== ws.deviceId ||
-            deviceTokens[pending.oldKey]?.deviceId !== ws.deviceId) {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+            deviceTokens[pending.oldKey]?.deviceId !== ws.deviceId ||
+            deviceTokens[pending.nextKey]?.rotationSupersedes !== pending.oldKey) {
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
             operation: 'ROTATE_TOKEN_ACK', message: 'No pending token rotation' } }));
           break;
         }
         try {
-          const replacement = Object.assign(Object.create(null), deviceTokens);
-          delete replacement[pending.oldKey];
-          const confirmed = { ...replacement[pending.nextKey] };
-          delete confirmed.rotationSupersedes;
-          replacement[pending.nextKey] = confirmed;
+          const replacement = committedDeviceTokenStore(
+            ws.deviceId, pending.nextKey, deviceTokens[pending.nextKey]);
           persistDeviceTokens(replacement);
           deviceTokens = replacement;
           ws.deviceToken = pending.nextToken;
@@ -1371,11 +1518,11 @@ wss.on('connection', (ws, req) => {
               other.close(4001, 'rotated');
             }
           }
-          ws.send(JSON.stringify({ eventType: 'TOKEN_ROTATION_COMMITTED', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'TOKEN_ROTATION_COMMITTED', payload: {
             deviceId: ws.deviceId } }));
           appendAuditLog('token_rotated', { deviceId: ws.deviceId }, ws);
         } catch (error) {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
             operation: 'ROTATE_TOKEN_ACK', message: 'Could not confirm token rotation' } }));
         }
         break;
@@ -1385,16 +1532,23 @@ wss.on('connection', (ws, req) => {
         const oldKey = ws.deviceTokenKey;
         const existing = oldKey && Object.hasOwn(deviceTokens, oldKey) ? deviceTokens[oldKey] : null;
         if (!existing || existing.deviceId !== ws.deviceId) {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
             operation: 'ROTATE_TOKEN', message: 'Current device credential is invalid' } }));
+          break;
+        }
+        const hasStagedSuccessor = Object.entries(deviceTokens).some(([key, record]) =>
+          key !== oldKey && record.deviceId === ws.deviceId
+            && Object.hasOwn(record, 'rotationSupersedes'));
+        if (hasStagedSuccessor) {
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
+            operation: 'ROTATE_TOKEN', message: 'A token rotation is already pending' } }));
           break;
         }
         try {
           const newToken = crypto.randomBytes(32).toString('hex');
           const newKey = deviceTokenKey(newToken);
-          const replacement = Object.assign(Object.create(null), deviceTokens);
-          delete replacement[oldKey];
-          replacement[newKey] = { ...existing, issuedAt: Date.now() };
+          const replacement = committedDeviceTokenStore(
+            ws.deviceId, newKey, { ...existing, issuedAt: Date.now() });
           persistDeviceTokens(replacement); // Must succeed before changing memory or announcing token.
           deviceTokens = replacement;
           delete sessions[ws.deviceToken];
@@ -1406,11 +1560,11 @@ wss.on('connection', (ws, req) => {
               other.close(4001, 'device token rotated');
             }
           }
-          ws.send(JSON.stringify({ eventType: 'TOKEN_ROTATED', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'TOKEN_ROTATED', payload: {
             deviceId: ws.deviceId, issuedToken: newToken } }));
           appendAuditLog('token_rotated', { deviceId: ws.deviceId }, ws);
         } catch (error) {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
             operation: 'ROTATE_TOKEN', message: 'Could not persist the new device credential' } }));
         }
         break;
@@ -1432,12 +1586,12 @@ wss.on('connection', (ws, req) => {
             persistDeviceTokens(replacement);
             deviceTokens = replacement;
           } catch (error) {
-            ws.send(JSON.stringify({ eventType: 'ERROR', payload: {
+            sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: {
               operation: 'REVOKE_TOKEN', message: 'Could not persist revocation' } }));
             break;
           }
           // Confirm success before closing the revoking controller's socket.
-          ws.send(JSON.stringify({ eventType: 'TOKEN_REVOKED', payload: { deviceId: targetDeviceId } }));
+          sendMessage(ws, JSON.stringify({ eventType: 'TOKEN_REVOKED', payload: { deviceId: targetDeviceId } }));
           for (const client of clients) {
             if (client.deviceId === targetDeviceId) {
               client.authenticated = false;
@@ -1445,7 +1599,7 @@ wss.on('connection', (ws, req) => {
             }
           }
         } else {
-          ws.send(JSON.stringify({ eventType: 'ERROR', payload: { message: 'Unknown device' } }));
+          sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: { message: 'Unknown device' } }));
         }
         break;
       }
@@ -1457,7 +1611,7 @@ wss.on('connection', (ws, req) => {
           deviceName: info.deviceName,
           issuedAt: info.issuedAt
         }));
-        ws.send(JSON.stringify({ eventType: 'DEVICE_LIST', payload: list }));
+        sendMessage(ws, JSON.stringify({ eventType: 'DEVICE_LIST', payload: list }));
         break;
       }
       case 'FETCH_AUDIT_LOG': {
@@ -1472,7 +1626,7 @@ wss.on('connection', (ws, req) => {
         } catch {
           entries = [];
         }
-        ws.send(JSON.stringify({ eventType: 'AUDIT_LOG', payload: entries }));
+        sendMessage(ws, JSON.stringify({ eventType: 'AUDIT_LOG', payload: entries }));
         break;
       }
       case 'KILL_TASK': {
@@ -1481,12 +1635,7 @@ wss.on('connection', (ws, req) => {
         if (task) {
           // Prompt tasks no longer have an OS pid to kill (they run inside the
           // persistent opencode server) — abort the in-flight generation instead.
-          if (task.sessionId) {
-            ocFetch(`/session/${task.sessionId}/abort`, { method: 'POST' }).catch(() => {});
-          }
-          delete tasks[tid];
-          pushTaskRemoved(tid);
-          pushChatMessage('Cancelled', false, 'Cancelled', false);
+          beginPromptCancellation(task, ws);
         }
         break;
       }
@@ -1512,7 +1661,7 @@ wss.on('connection', (ws, req) => {
         break;
       }
       default: {
-        ws.send(JSON.stringify({ eventType: 'ERROR', payload: { message: `Unknown eventType: ${eventType}` } }));
+        sendMessage(ws, JSON.stringify({ eventType: 'ERROR', payload: { message: `Unknown eventType: ${eventType}` } }));
       }
     }
   });

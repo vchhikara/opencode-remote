@@ -102,33 +102,40 @@ fun MainShell(
     val navController = rememberNavController()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
-    val issuedToken by sessionManager.issuedToken.collectAsStateWithLifecycle()
+    val credentialToPersist by sessionManager.credentialToPersist.collectAsStateWithLifecycle()
     val preparedRotation by sessionManager.preparedRotation.collectAsStateWithLifecycle()
     val connectionState by sessionManager.connectionState.collectAsStateWithLifecycle()
 
     // Task 8.1 close-the-loop (carried over from the old dashboard): when the bridge
     // issues a fresh per-device token in place of the pairing secret we connected with,
     // persist it — otherwise a later reconnect would strand this device.
-    LaunchedEffect(issuedToken) {
-        val fresh = issuedToken ?: return@LaunchedEffect
-        tokenStorage.getLastCredentials()?.let { creds ->
-            withContext(Dispatchers.IO) {
-                tokenStorage.saveCredentials(creds.host, creds.port, fresh, creds.deviceName, creds.scheme)
-            }
+    LaunchedEffect(credentialToPersist) {
+        val credential = credentialToPersist ?: return@LaunchedEffect
+        val saved = withContext(Dispatchers.IO) {
+            tokenStorage.saveCredentials(
+                credential.host,
+                credential.port,
+                credential.token,
+                credential.deviceName,
+                credential.scheme
+            )
         }
+        if (saved) sessionManager.acknowledgePersistedCredential(credential)
     }
 
     // Confirm rotation only after encrypted storage has durably committed.
-    LaunchedEffect(preparedRotation?.issuedToken) {
+    LaunchedEffect(preparedRotation) {
         val prepared = preparedRotation ?: return@LaunchedEffect
         val saved = withContext(Dispatchers.IO) {
-            tokenStorage.getLastCredentials()?.let { creds ->
-                tokenStorage.saveCredentials(
-                    creds.host, creds.port, prepared.issuedToken, creds.deviceName, creds.scheme
-                )
-            } ?: false
+            tokenStorage.saveCredentials(
+                prepared.host,
+                prepared.port,
+                prepared.issuedToken,
+                prepared.deviceName,
+                prepared.scheme
+            )
         }
-        if (saved) sessionManager.acknowledgePreparedRotation(prepared.issuedToken)
+        if (saved) sessionManager.acknowledgePreparedRotation(prepared)
     }
 
     // Reconnect-on-resume (Task 7.2.1, carried over): re-drive connect() on every

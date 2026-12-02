@@ -2,6 +2,8 @@
 // Node's built-in test runner (`node --test`) auto-discovers *.test.js files
 // in this directory; this file is a plain module they all `require(...)`.
 const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const WebSocket = require('ws');
 
@@ -22,9 +24,22 @@ function startBridge(port, token, workspaceRoot, extraEnv = {}) {
   // pollute a real dev machine's paired-device store) — scope it to this
   // test's own workspace root unless the caller already overrode it.
   const deviceStorePath = extraEnv.DEVICE_STORE_PATH || path.join(workspaceRoot, '.device-tokens.json');
+  // Session metadata also defaults under $HOME. Keep every test process in a
+  // separate private directory outside its repository fixture unless a test
+  // deliberately supplies a shared directory to exercise restart behavior.
+  const sessionStateDir = extraEnv.SESSION_STATE_DIR
+    || fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-test-session-state-'));
   const child = spawn(process.execPath, [BRIDGE_ENTRY, String(port)], {
     cwd: workspaceRoot,
-    env: { ...process.env, BRIDGE_TOKEN: token, WORKSPACE_ROOT: workspaceRoot, PORT: String(port), DEVICE_STORE_PATH: deviceStorePath, ...extraEnv }
+    env: {
+      ...process.env,
+      BRIDGE_TOKEN: token,
+      WORKSPACE_ROOT: workspaceRoot,
+      PORT: String(port),
+      DEVICE_STORE_PATH: deviceStorePath,
+      SESSION_STATE_DIR: sessionStateDir,
+      ...extraEnv
+    }
   });
   return child;
 }
@@ -49,8 +64,8 @@ function waitForPort(port, timeoutMs = 4000) {
 // Opens a client WebSocket with a FIFO message queue so messages that arrive
 // before nextMessage() is called are not lost (a plain `ws.once('message')`
 // pattern drops any message that arrives while no listener is attached).
-function connectClient(port) {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+function connectClient(port, options) {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, options);
   ws._queue = [];
   ws._waiters = [];
   ws.on('message', d => {
