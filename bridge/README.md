@@ -51,7 +51,10 @@ unreachable from the public internet.
 ### Option B — Cloudflare Tunnel (reachable via a public hostname)
 
 Use this if you want a stable public hostname instead of a private mesh (e.g. to
-share access, or your Android device can't run Tailscale).
+share access, or your Android device can't run Tailscale). Before publishing the
+hostname, protect `/ws` with Cloudflare Access when your clients can satisfy its
+policy, or with a Cloudflare edge rate-limiting rule. The bridge's limiter is a
+backstop, not a replacement for controls at the public edge.
 
 1. Install `cloudflared` on the bridge machine and authenticate against a
    Cloudflare account/zone you control:
@@ -63,23 +66,35 @@ share access, or your Android device can't run Tailscale).
    cloudflared tunnel create opencode-remote-bridge
    cloudflared tunnel route dns opencode-remote-bridge bridge.yourdomain.com
    ```
-3. Run the tunnel, pointing it at the bridge's local port (the bridge's WebSocket
-   handshake is plain HTTP/`ws://` locally — Cloudflare terminates TLS for you):
+3. Bind the bridge to loopback and enable its explicit trusted-proxy mode. This
+   mode accepts `CF-Connecting-IP` only when the immediate socket peer is listed
+   in `TRUSTED_PROXY_IPS`; requests with a missing or invalid identity are
+   rejected. Do not set this variable for direct LAN or Tailscale connections.
+   ```bash
+   BRIDGE_HOST=127.0.0.1 TRUSTED_PROXY_IPS=127.0.0.1 node main.js <bridge-port>
+   ```
+4. Run the tunnel, pointing it at the bridge's local port (the bridge's WebSocket
+   handshake is plain HTTP/`ws://` locally — Cloudflare terminates TLS and
+   supplies the edge-controlled client IP):
    ```bash
    cloudflared tunnel run --url ws://127.0.0.1:<bridge-port> opencode-remote-bridge
    ```
-4. In the Android app's pairing screen, enter `bridge.yourdomain.com` as
+5. In the Android app's pairing screen, enter `bridge.yourdomain.com` as
    the host, set port `443` and **Transport** to `wss`. The TLS proxy must
    accept `/ws`. The bridge speaks `ws` on the private side. Never use the
    `ws` mode to the public hostname.
-5. Verify from any network outside your LAN (e.g. mobile data with Wi-Fi off) that
+6. Verify from any network outside your LAN (e.g. mobile data with Wi-Fi off) that
    the app connects through the public hostname.
 
 ### Notes
 
-- Either option relies on the bridge's own token-based auth (`BRIDGE_TOKEN` /
-  the CONNECT handshake) as the actual access control — the tunnel only solves
-  *reachability*, not *authorization*. Don't skip pairing with a real token.
-- A public Cloudflare Tunnel hostname is reachable by anyone who has the URL and
-  the auth token; prefer Tailscale (Option A) if you don't need to share access
-  outside your own devices.
+- Both options still require the bridge's token-based auth (`BRIDGE_TOKEN` / the
+  CONNECT handshake). Never treat tunnel reachability or source-IP throttling as
+  a substitute for pairing with a real token.
+- Trusted proxy mode is intentionally fail-closed: only explicitly allowlisted
+  proxy IPs may connect, and they must supply exactly one valid
+  `CF-Connecting-IP`. Forwarded identity headers are ignored in every other
+  deployment mode.
+- A public Cloudflare Tunnel hostname remains an Internet-facing endpoint. Keep
+  its Access or edge rate-limiting policy enabled, and prefer Tailscale (Option
+  A) when you do not need a public hostname.

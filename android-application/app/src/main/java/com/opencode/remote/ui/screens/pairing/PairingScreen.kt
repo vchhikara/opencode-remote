@@ -76,15 +76,24 @@ fun PairingScreen(
 
     LaunchedEffect(connectionState) {
         if (connectionState is ConnectionState.Connected) {
-            val p = port.toIntOrNull() ?: 8080
-            // On pairing the bridge supplies a per-device bearer. Never save
-            // the already-spent one-time QR secret in place of that bearer.
-            val issued = sessionManager.issuedToken.value ?: token
-            val persisted = withContext(Dispatchers.IO) {
-                tokenStorage.saveCredentials(host, p, issued, deviceName, scheme)
-            }
-            if (persisted) {
-                onNavigateToWorkspaces()
+            // Persist the immutable endpoint-and-token snapshot accepted by the
+            // active handshake, never the editable fields of a later target.
+            val credential = sessionManager.credentialToPersist.value
+            if (credential == null) {
+                storageError = "Could not identify the connected bridge credential."
+                sessionManager.disconnect()
+            } else if (withContext(Dispatchers.IO) {
+                    tokenStorage.saveCredentials(
+                        credential.host,
+                        credential.port,
+                        credential.token,
+                        credential.deviceName,
+                        credential.scheme
+                    )
+                }) {
+                if (sessionManager.acknowledgePersistedCredential(credential)) {
+                    onNavigateToWorkspaces()
+                }
             } else {
                 storageError = "Could not save the device credential."
                 sessionManager.disconnect()

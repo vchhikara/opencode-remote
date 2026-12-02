@@ -13,6 +13,9 @@ const { WebSocketServer } = require('ws');
 const args = process.argv.slice(2);
 const portIdx = args.indexOf('--port');
 const port = portIdx !== -1 ? parseInt(args[portIdx + 1], 10) : 4096;
+const messageDelayMs = Number.parseInt(process.env.FAKE_MESSAGE_DELAY_MS || '0', 10) || 0;
+const abortDelayMs = Number.parseInt(process.env.FAKE_ABORT_DELAY_MS || '0', 10) || 0;
+const abortStatus = Number.parseInt(process.env.FAKE_ABORT_STATUS || '200', 10) || 200;
 
 let sessionCounter = 0;
 const knownSessions = new Set(); // ids ever returned by POST /session, for GET /session/:id existence checks
@@ -131,15 +134,19 @@ function dispatch(req, res, url, body) {
     return;
   }
   if (req.method === 'POST' && /^\/session\/[^/]+\/message$/.test(url)) {
-    res.writeHead(200, { 'content-type': 'application/json' });
     const text = body && body.parts && body.parts[0] && body.parts[0].text;
-    if (text === 'TRIGGER_ERROR') {
-      // Matches the real 200-with-result.info.error shape (a provider/auth
-      // failure) that PROGRESS.md documents runPrompt() must handle.
-      res.end(JSON.stringify({ info: { role: 'assistant', error: { name: 'ProviderError', data: { message: 'fake provider failure' } } }, parts: [] }));
-    } else {
-      res.end(JSON.stringify({ info: { role: 'assistant', error: null }, parts: [{ type: 'text', text: 'canned reply' }] }));
-    }
+    const reply = () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (text === 'TRIGGER_ERROR') {
+        // Matches the real 200-with-result.info.error shape (a provider/auth
+        // failure) that PROGRESS.md documents runPrompt() must handle.
+        res.end(JSON.stringify({ info: { role: 'assistant', error: { name: 'ProviderError', data: { message: 'fake provider failure' } } }, parts: [] }));
+      } else {
+        res.end(JSON.stringify({ info: { role: 'assistant', error: null }, parts: [{ type: 'text', text: 'canned reply' }] }));
+      }
+    };
+    if (messageDelayMs) setTimeout(reply, messageDelayMs);
+    else reply();
     return;
   }
   if (req.method === 'GET' && /^\/session\/[^/]+\/diff$/.test(url)) {
@@ -157,8 +164,12 @@ function dispatch(req, res, url, body) {
     return;
   }
   if (req.method === 'POST' && /^\/session\/[^/]+\/abort$/.test(url)) {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end('{}');
+    const reply = () => {
+      res.writeHead(abortStatus, { 'content-type': 'application/json' });
+      res.end(abortStatus >= 400 ? JSON.stringify({ error: 'abort failed' }) : '{}');
+    };
+    if (abortDelayMs) setTimeout(reply, abortDelayMs);
+    else reply();
     return;
   }
   if (req.method === 'GET' && url === '/event') {
