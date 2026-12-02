@@ -126,7 +126,7 @@ test('two devices pairing with the same secret get different tokens and both aut
   }
 });
 
-test('REVOKE_TOKEN closes the revoked device and rejects it on reconnect (Task 8.2.1)', async () => {
+test('REVOKE_TOKEN bypasses a compromised controller lease and rejects reconnect (Task 8.2.1)', async () => {
   const port = 44000 + Math.floor(Math.random() * 2000);
   const pairingToken = 'pairingsecret3';
   const wsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-auth8c-'));
@@ -151,8 +151,18 @@ test('REVOKE_TOKEN closes the revoked device and rejects it on reconnect (Task 8
     await nextMessage(wsAdmin); // CONNECTED
     await nextMessage(wsAdmin); // WORKSPACE_LIST
 
+    // A malformed mutation still acquires the current implementation's lease.
+    // Credential recovery from another paired device must remain available.
+    wsVictim.send(JSON.stringify({ eventType: 'PROMPT', payload: '' }));
+    const promptError = await nextMessage(wsVictim);
+    assert.strictEqual(promptError.eventType, 'ERROR');
+    assert.strictEqual(promptError.payload.operation, 'PROMPT');
+
     const victimClosed = waitForClose(wsVictim);
     wsAdmin.send(JSON.stringify({ eventType: 'REVOKE_TOKEN', payload: victimDeviceId }));
+    const revoked = await nextMessage(wsAdmin);
+    assert.strictEqual(revoked.eventType, 'TOKEN_REVOKED');
+    assert.strictEqual(revoked.payload.deviceId, victimDeviceId);
     const revokedCode = await victimClosed;
     assert.strictEqual(revokedCode, 4001, 'expected the revoked device\'s socket to be closed with 4001');
 

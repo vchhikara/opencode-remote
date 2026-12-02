@@ -128,7 +128,7 @@ No payload. Older clients may rotate in one step and receive `TOKEN_ROTATED`, im
 ```json
 { "eventType": "REVOKE_TOKEN", "payload": "deviceId" }
 ```
-Bare string device id (not the token itself). Atomically removes all verifiers (including staged replacements) for that device, replies `TOKEN_REVOKED` and force-closes its open sockets (code `4001`). A persistence failure replies `ERROR` and preserves the old verifier.
+Bare string device id (not the token itself). Any authenticated paired device may invoke this even while another device owns the controller lease. Atomically removes all verifiers (including staged replacements) for that device, replies `TOKEN_REVOKED` and force-closes its open sockets (code `4001`). A persistence failure replies `ERROR` and preserves the old verifier.
 
 ### `FETCH_AUDIT_LOG`
 No payload. Replies `AUDIT_LOG` with up to the last 200 entries.

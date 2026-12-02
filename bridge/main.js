@@ -158,9 +158,11 @@ const MUTATING_ACTIONS = new Set([
   'OPEN_WORKSPACE', 'ADD_WORKSPACE', 'OPEN_SESSION_GLOBAL', 'SWITCH_SESSION',
   'NEW_SESSION', 'FORK_SESSION', 'PROMPT', 'TERMINAL', 'TERMINAL_RESIZE',
   'PERMISSION_REPLY', 'QUESTION_REPLY', 'QUESTION_REJECT', 'GIT', 'KILL_TASK',
-  'ACCEPT_DIFF', 'REJECT_DIFF', 'REVOKE_TOKEN', 'ROTATE_TOKEN',
+  'ACCEPT_DIFF', 'REJECT_DIFF', 'ROTATE_TOKEN',
   'ROTATE_TOKEN_PREPARE', 'ROTATE_TOKEN_ACK'
 ]);
+// Credential recovery must not depend on controller ownership: after the
+// authentication gate, any paired device may revoke a compromised controller.
 const CONTEXT_SWITCH_ACTIONS = new Set([
   'OPEN_WORKSPACE', 'OPEN_SESSION_GLOBAL', 'SWITCH_SESSION',
   'NEW_SESSION', 'FORK_SESSION'
