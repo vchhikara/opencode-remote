@@ -7,14 +7,20 @@ const { startBridge, waitForPort, connectAndAuth, nextMessageOrTimeoutSafe, stop
 
 const FAKE_OPENCODE = path.join(__dirname, '..', 'test-fixtures', 'fake-opencode.js');
 
-async function startWithFakeOpencode(wsRootOverride) {
+async function startWithFakeOpencode(wsRootOverride, sessionStateDirOverride) {
   const port = 30000 + Math.floor(Math.random() * 2000);
   const ocPort = 32000 + Math.floor(Math.random() * 2000);
   const token = 'sessiontesttoken';
   const wsRoot = wsRootOverride || fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-sess-'));
-  const child = startBridge(port, token, wsRoot, { OPCODE: FAKE_OPENCODE, OC_SERVE_PORT: String(ocPort) });
+  const sessionStateDir = sessionStateDirOverride
+    || fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-sess-state-'));
+  const child = startBridge(port, token, wsRoot, {
+    OPCODE: FAKE_OPENCODE,
+    OC_SERVE_PORT: String(ocPort),
+    SESSION_STATE_DIR: sessionStateDir
+  });
   await waitForPort(port);
-  return { child, port, ocPort, token, wsRoot };
+  return { child, port, ocPort, token, wsRoot, sessionStateDir };
 }
 
 test('NEW_SESSION creates a session and switches to it', async () => {
@@ -143,7 +149,7 @@ test('FORK_SESSION creates a forked session and switches to it (Task 3.4 stretch
 
 test('session id persists across a bridge restart in the same workspace', async () => {
   const wsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-sess-persist-'));
-  const { child, port, token, ocPort } = await startWithFakeOpencode(wsRoot);
+  const { child, port, token, ocPort, sessionStateDir } = await startWithFakeOpencode(wsRoot);
   let firstState;
   try {
     const { ws } = await connectAndAuth(port, token);
@@ -160,14 +166,22 @@ test('session id persists across a bridge restart in the same workspace', async 
     await stopBridge(child);
   }
 
-  const stateFile = path.join(wsRoot, '.opencode-remote-session.json');
+  const stateFiles = fs.readdirSync(sessionStateDir).filter(name => name.endsWith('.json'));
+  assert.strictEqual(stateFiles.length, 1, 'expected one state file keyed to the canonical workspace');
+  const stateFile = path.join(sessionStateDir, stateFiles[0]);
   assert.ok(fs.existsSync(stateFile), 'expected a persisted session state file after the first PROMPT');
+  assert.strictEqual(fs.statSync(sessionStateDir).mode & 0o777, 0o700, 'session state directory must be private');
+  assert.strictEqual(fs.statSync(stateFile).mode & 0o777, 0o600, 'session state file must be private');
   firstState = JSON.parse(fs.readFileSync(stateFile, 'utf-8'));
   assert.ok(firstState.sessionId, 'expected a persisted sessionId');
 
   // Restart the bridge on the same workspace + same fake opencode instance
   // (same ocPort so knownSessions is preserved) and confirm it reuses the id.
-  const child2 = startBridge(port, token, wsRoot, { OPCODE: FAKE_OPENCODE, OC_SERVE_PORT: String(ocPort) });
+  const child2 = startBridge(port, token, wsRoot, {
+    OPCODE: FAKE_OPENCODE,
+    OC_SERVE_PORT: String(ocPort),
+    SESSION_STATE_DIR: sessionStateDir
+  });
   try {
     await waitForPort(port);
     const { ws: ws2 } = await connectAndAuth(port, token);
